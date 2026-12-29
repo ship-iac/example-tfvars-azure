@@ -1,6 +1,6 @@
 locals {
   replicas = {
-    dev  = 2
+    dev  = 3
     prod = 3
   }
   storage_account = "/subscriptions/${var.subscription_id}/resourceGroups/shipmate-example/providers/Microsoft.Storage/storageAccounts/shipmateexample0f8e239a"
