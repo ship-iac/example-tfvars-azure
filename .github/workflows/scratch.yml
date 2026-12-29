@@ -6,7 +6,7 @@ on:
     inputs:
       check:
         type: choice
-        options: [access, show, tamper, strand, lease, az-break]
+        options: [access, show, tamper, strand, lease, az-break, init-errors]
         required: true
       binding:
         description: The GitHub Environment to run as
@@ -102,12 +102,12 @@ jobs:
           expect "overwrite $own/tfvars/$COMPONENT.txt" "$(put "$own/tfvars/$COMPONENT.txt" 'changed by hand' | code)" 201
           exit $failed
       - uses: opentofu/setup-opentofu@a1320f892987e89d278cc92dc5adc984fb93aca4 # v2.0.2
-        if: inputs.check == 'strand'
+        if: inputs.check == 'strand' || inputs.check == 'init-errors'
         with:
           tofu_version: 1.13.1
           tofu_wrapper: false
       - uses: ship-iac/shipmate/actions/cloud-credentials@main
-        if: inputs.check == 'strand'
+        if: inputs.check == 'strand' || inputs.check == 'init-errors'
         with:
           cred: '{"tenant_id":"${{ vars.AZ_TENANT_ID }}","subscription_id":"${{ vars.AZ_SUBSCRIPTION_ID }}","client_id":"${{ fromJSON(env.CLIENTS)[inputs.binding] }}"}'
       # Its own configuration on the component's state: a plan that is killed writes no state.
@@ -147,6 +147,21 @@ jobs:
           echo "before the lock: etag $etag"
           echo "stranded lock: $(base64 -d <<< "$meta" | jq -r .ID)"
           expect "lease 60 s after the kill" "$(blob HEAD "$state" | header x-ms-lease-state)" leased
+          exit $failed
+      # The texts docs/troubleshooting.md quotes: a container without a role, a workspace that does not exist.
+      - name: Errors of tofu init
+        if: inputs.check == 'init-errors'
+        run: |
+          . "$RUNNER_TEMP/lib.sh"
+          try() { # <title> <container> [NAME=value]
+            local dir; dir=$(mktemp -d); cd "$dir"
+            printf 'terraform {\n  backend "azurerm" {}\n}\n' > main.tf
+            echo "== $1"
+            env "${@:3}" tofu init -input=false -reconfigure -no-color -backend-config="storage_account_name=$ACCOUNT" \
+              -backend-config="container_name=$2" -backend-config="key=tfvars/$COMPONENT.tfstate" && failed=1 || true
+          }
+          try "no role on $other-state" "$other-state"
+          try "no workspace ghost in $own-state" "$own-state" TF_WORKSPACE=ghost
           exit $failed
       - name: Lease without metadata
         if: inputs.check == 'lease'
