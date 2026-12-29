@@ -1,0 +1,32 @@
+# One directory per component runs once per environment. `TF_VAR_env` tells the runs apart:
+# it picks the state container, the resource container and the environment's own values.
+layout: tf_vars
+
+# Each environment has its own applications. They reach only its containers. Every id is a repository variable.
+identities:
+  dev:
+    azure:
+      tenant: {vars: AZ_TENANT_ID}
+      subscription: {vars: AZ_SUBSCRIPTION_ID}
+      plan: {vars: AZ_DEV_PLAN}
+      apply: {vars: AZ_DEV_APPLY}
+  prod:
+    azure:
+      tenant: {vars: AZ_TENANT_ID}
+      subscription: {vars: AZ_SUBSCRIPTION_ID}
+      plan: {vars: AZ_PROD_PLAN}
+      apply: {vars: AZ_PROD_APPLY}
+
+environments:
+  dev:
+    identity: dev
+    vars: {TF_VAR_env: dev, TF_VAR_subscription_id: {vars: AZ_SUBSCRIPTION_ID}}
+
+  # A bare `shipmate apply` finishes dev before it starts prod.
+  prod:
+    identity: prod
+    vars: {TF_VAR_env: prod, TF_VAR_subscription_id: {vars: AZ_SUBSCRIPTION_ID}}
+    needs: [dev]
+
+# Adds the shipmate commands to plan comments.
+command_hints: true

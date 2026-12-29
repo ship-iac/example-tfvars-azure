@@ -1,0 +1,56 @@
+# Creates a component's empty first state. The plan application only reads state, and the first
+# `tofu init` of a component writes it, so without this a new component's plan fails.
+# The job has the apply application's rights, so it checks out nothing and runs no component code.
+name: first state
+run-name: first state · ${{ inputs.environment }} / ${{ inputs.component }}
+on:
+  workflow_dispatch:
+    inputs:
+      environment:
+        type: choice
+        options: [dev, prod]
+        required: true
+      component:
+        description: The component's directory name
+        type: string
+        required: true
+permissions: {}
+jobs:
+  create:
+    runs-on: ubuntu-26.04-arm
+    timeout-minutes: 5
+    environment: ${{ inputs.environment }}-apply
+    permissions:
+      id-token: write
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Check the component name
+        env:
+          COMPONENT: ${{ inputs.component }}
+        run: |
+          [[ $COMPONENT =~ ^[a-z0-9-]+$ ]] || { echo "::error::A component name holds only a-z, 0-9 and -."; exit 1; }
+      - uses: opentofu/setup-opentofu@a1320f892987e89d278cc92dc5adc984fb93aca4 # v2.0.2
+        with:
+          tofu_version: 1.13.1
+          tofu_wrapper: false
+      - uses: ship-iac/shipmate/actions/cloud-credentials@main
+        with:
+          cred: >-
+            {"tenant_id": "${{ vars.AZ_TENANT_ID }}", "subscription_id": "${{ vars.AZ_SUBSCRIPTION_ID }}",
+            "client_id": "${{ vars[format('AZ_{0}_APPLY', inputs.environment)] }}"}
+      - name: Create the state
+        env:
+          CONTAINER: ${{ inputs.environment }}-state
+          COMPONENT: ${{ inputs.component }}
+          TF_IN_AUTOMATION: "true"
+        # Leaves an existing state as it is.
+        run: |
+          mkdir "$RUNNER_TEMP/first-state"
+          cd "$RUNNER_TEMP/first-state"
+          printf 'terraform {\n  backend "azurerm" {}\n}\n' > main.tf
+          tofu init -input=false \
+            -backend-config=storage_account_name=shipmateexample0f8e239a \
+            -backend-config="container_name=$CONTAINER" \
+            -backend-config="key=tfvars/$COMPONENT.tfstate"
