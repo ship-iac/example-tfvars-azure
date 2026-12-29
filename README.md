@@ -73,7 +73,7 @@ gh workflow run first-state.yml -f environment=prod -f component=<directory>
 
 When both runs are green, comment `shipmate plan` on the pull request. An existing state is left as it is.
 
-A component declares `env` and `subscription_id`, and needs a `names.tftest.hcl` and a committed `.terraform.lock.hcl`. To write the lock file, run `tofu init -backend=false` and then `tofu providers lock -platform=linux_amd64` in its directory. For a new environment:
+A component declares `env` and `subscription_id`, and needs a `names.tftest.hcl` and a committed `.terraform.lock.hcl`. To write the lock file, run `terramate generate`, then `tofu init -backend=false` and `tofu providers lock -platform=linux_amd64` in its directory. For a new environment:
 
 1. Create its containers, applications and GitHub Environments, and set the variables of its applications.
 2. Merge its entries under `identities` and `environments` in `.github/shipmate-config.yml`, and its option in `first-state.yml`, on their own, because both are read from the default branch. Give the environment the same `TF_VAR_subscription_id` as `dev`.
