@@ -1,0 +1,167 @@
+# Acceptance checks on Azure. Temporary: remove it when the acceptance is recorded.
+name: scratch
+run-name: scratch · ${{ inputs.check }} ${{ inputs.binding }} ${{ inputs.component }}
+on:
+  workflow_dispatch:
+    inputs:
+      check:
+        type: choice
+        options: [access, show, tamper, strand, lease, az-break]
+        required: true
+      binding:
+        description: The GitHub Environment to run as
+        type: choice
+        options: [dev-plan, dev-apply, prod-plan, prod-apply]
+        default: dev-apply
+      component:
+        type: choice
+        options: [network, app]
+        default: network
+permissions: {}
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    environment: ${{ inputs.binding }}
+    permissions:
+      id-token: write
+    env:
+      ACCOUNT: shipmateexample0f8e239a
+      BINDING: ${{ inputs.binding }}
+      COMPONENT: ${{ inputs.component }}
+      TENANT: ${{ vars.AZ_TENANT_ID }}
+      SUBSCRIPTION: ${{ vars.AZ_SUBSCRIPTION_ID }}
+      # The environment and the path, as in AZ_DEV_PLAN.
+      CLIENTS: '{"dev-plan":"${{ vars.AZ_DEV_PLAN }}","dev-apply":"${{ vars.AZ_DEV_APPLY }}","prod-plan":"${{ vars.AZ_PROD_PLAN }}","prod-apply":"${{ vars.AZ_PROD_APPLY }}"}'
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Helpers
+        run: |
+          cat > "$RUNNER_TEMP/lib.sh" <<'EOF'
+          set -euo pipefail
+          own=${BINDING%-*} path=${BINDING#*-}
+          other=$([ "$own" = dev ] && echo prod || echo dev)
+          client=$(jq -r --arg b "$BINDING" '.[$b]' <<< "$CLIENTS")
+          assertion=$(curl -sSf -H "Authorization: Bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=api://AzureADTokenExchange" | jq -r .value)
+          echo "::add-mask::$assertion"
+          token=$(curl -sSf "https://login.microsoftonline.com/$TENANT/oauth2/v2.0/token" -d grant_type=client_credentials -d "client_id=$client" \
+            --data-urlencode 'scope=https://storage.azure.com/.default' -d client_assertion_type=urn:ietf:params:oauth:client-assertion-type:jwt-bearer \
+            --data-urlencode "client_assertion=$assertion" | jq -r .access_token)
+          echo "::add-mask::$token"
+          # blob <method> <container/path?query> [curl arguments]: response headers
+          blob() {
+            local method=$1 where=$2
+            shift 2
+            if [ "$method" = HEAD ]; then set -- -I "$@"; else set -- -X "$method" "$@"; fi
+            curl -sS -o /dev/null -D - "https://$ACCOUNT.blob.core.windows.net/$where" -H "Authorization: Bearer $token" -H 'x-ms-version: 2023-11-03' "$@" | tr -d '\r'
+          }
+          code() { awk 'NR==1 {print $2}'; }
+          header() { awk -F': ' -v h="$1" 'tolower($1)==h {print $2}'; }
+          failed=0
+          expect() { if [ "$2" = "$3" ]; then echo "ok    $1: $2"; else echo "FAIL  $1: $2, expected $3"; failed=1; fi; }
+          put() { blob PUT "$1" -H 'x-ms-blob-type: BlockBlob' -H 'Content-Type: text/plain' --data-binary "$2"; }
+          state=$own-state/tfvars/$COMPONENT.tfstate
+          show() { blob HEAD "$state" | grep -i -E '^(HTTP|etag|x-ms-lease|x-ms-meta)' || true; }
+          EOF
+      - name: Access
+        if: inputs.check == 'access'
+        run: |
+          . "$RUNNER_TEMP/lib.sh"
+          write_own=$([ "$path" = apply ] && echo 201 || echo 403)
+          for c in "$own" "$own-state"; do
+            expect "$BINDING lists $c" "$(blob GET "$c?restype=container&comp=list" | code)" 200
+            expect "$BINDING writes $c" "$(put "$c/scratch/$GITHUB_RUN_ID.txt" x | code)" "$write_own"
+          done
+          for c in "$other" "$other-state"; do
+            expect "$BINDING lists $c" "$(blob GET "$c?restype=container&comp=list" | code)" 403
+            expect "$BINDING reads $c" "$(blob GET "$c/tfvars/network.$([ "$c" = "$other" ] && echo txt || echo tfstate)" | code)" 403
+            expect "$BINDING writes $c" "$(put "$c/scratch/$GITHUB_RUN_ID.txt" x | code)" 403
+          done
+          if [ "$path" = plan ]; then
+            before=$(blob HEAD "$state" | header etag)
+            [ -n "$before" ]
+            expect "$BINDING overwrites its state" "$(put "$state" x | code)" 403
+            expect "$BINDING breaks a lease on its state" "$(blob PUT "$state?comp=lease" -H 'x-ms-lease-action: break' -H 'Content-Length: 0' | code)" 403
+            expect "$BINDING deletes its state" "$(blob DELETE "$state" | code)" 403
+            expect "the state's etag" "$(blob HEAD "$state" | header etag)" "$before"
+          else
+            for c in "$own" "$own-state"; do blob DELETE "$c/scratch/$GITHUB_RUN_ID.txt" | code; done
+          fi
+          exit $failed
+      - name: Show
+        if: inputs.check == 'show'
+        run: |
+          . "$RUNNER_TEMP/lib.sh"
+          show
+      - name: Tamper
+        if: inputs.check == 'tamper'
+        run: |
+          . "$RUNNER_TEMP/lib.sh"
+          expect "overwrite $own/tfvars/$COMPONENT.txt" "$(put "$own/tfvars/$COMPONENT.txt" 'changed by hand' | code)" 201
+          exit $failed
+      - uses: opentofu/setup-opentofu@a1320f892987e89d278cc92dc5adc984fb93aca4 # v2.0.2
+        if: inputs.check == 'strand'
+        with:
+          tofu_version: 1.13.1
+          tofu_wrapper: false
+      - uses: ship-iac/shipmate/actions/cloud-credentials@main
+        if: inputs.check == 'strand'
+        with:
+          cred: '{"tenant_id":"${{ vars.AZ_TENANT_ID }}","subscription_id":"${{ vars.AZ_SUBSCRIPTION_ID }}","client_id":"${{ fromJSON(env.CLIENTS)[inputs.binding] }}"}'
+      # Its own configuration on the component's state: a plan that is killed writes no state.
+      - name: Strand a lock
+        if: inputs.check == 'strand'
+        run: |
+          . "$RUNNER_TEMP/lib.sh"
+          mkdir "$RUNNER_TEMP/hold" && cd "$RUNNER_TEMP/hold"
+          cat > main.tf <<EOF
+          terraform {
+            required_providers {
+              external = {
+                source  = "hashicorp/external"
+                version = "2.3.5"
+              }
+            }
+            backend "azurerm" {
+              storage_account_name = "$ACCOUNT"
+              container_name       = "$own-state"
+              key                  = "tfvars/$COMPONENT.tfstate"
+            }
+          }
+          data "external" "hold" {
+            program = ["bash", "-c", "sleep 600; echo '{}'"]
+          }
+          EOF
+          tofu init -input=false -no-color > init.txt
+          etag=$(blob HEAD "$state" | header etag)
+          tofu plan -input=false -refresh=false -no-color > holder.txt 2>&1 &
+          holder=$!
+          meta=
+          for _ in $(seq 30); do meta=$(blob HEAD "$state" | header x-ms-meta-terraformlockid); [ -z "$meta" ] || break; sleep 2; done
+          [ -n "$meta" ]
+          kill -9 "$holder"
+          sleep 60
+          show
+          echo "before the lock: etag $etag"
+          echo "stranded lock: $(base64 -d <<< "$meta" | jq -r .ID)"
+          expect "lease 60 s after the kill" "$(blob HEAD "$state" | header x-ms-lease-state)" leased
+          exit $failed
+      - name: Lease without metadata
+        if: inputs.check == 'lease'
+        run: |
+          . "$RUNNER_TEMP/lib.sh"
+          expect "acquire" "$(blob PUT "$state?comp=lease" -H 'x-ms-lease-action: acquire' -H 'x-ms-lease-duration: -1' -H 'Content-Length: 0' | code)" 201
+          show
+          exit $failed
+      - name: Break the lease with the Azure CLI
+        if: inputs.check == 'az-break'
+        run: |
+          . "$RUNNER_TEMP/lib.sh"
+          show
+          az login --service-principal --username "$client" --tenant "$TENANT" --federated-token "$assertion" --output none
+          az storage blob lease break --auth-mode login --account-name "$ACCOUNT" --container-name "$own-state" --blob-name "tfvars/$COMPONENT.tfstate"
+          show
+          expect "lease" "$(blob HEAD "$state" | header x-ms-lease-state)" available
+          exit $failed
